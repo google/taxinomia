@@ -8,6 +8,8 @@ package expr
 
 import (
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 )
 
@@ -380,4 +382,269 @@ func mustEval(t *testing.T, src string) (Value, error) {
 		return NilValue(), err
 	}
 	return compiled.Bind(makeColumnGetter(0)).Eval(0)
+}
+
+func TestReplaceLimits(t *testing.T) {
+	// Small legitimate uses of function and method replace(), including old == "".
+	for _, tt := range []struct {
+		src  string
+		want string
+	}{
+		{`replace("hello world", "world", "there")`, "hello there"},
+		{`"hello".replace("l", "L")`, "heLLo"},
+		{`replace("ab", "", "-")`, "-a-b-"},
+		{`"ab".replace("", "-")`, "-a-b-"},
+		{`replace("abc", "z", "xxxxxxxxxx")`, "abc"},
+		{`replace("abc", "a", "a")`, "abc"},
+	} {
+		val, err := mustEval(t, tt.src)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tt.src, err)
+		}
+		if val.AsString() != tt.want {
+			t.Errorf("%s = %q, want %q", tt.src, val.AsString(), tt.want)
+		}
+	}
+
+	// Nested replace(..., "", ...) exponential amplification must fail cleanly.
+	nestedEmpty := `"a"`
+	for i := 0; i < 10; i++ {
+		nestedEmpty = fmt.Sprintf(`replace(%s, "", "aaaaaaaaaa")`, nestedEmpty)
+	}
+	if _, err := mustEval(t, nestedEmpty); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("nested replace(..., \"\", ...): err = %v, want maximum length error", err)
+	}
+
+	// Chained method .replace() exponential amplification must fail cleanly.
+	chainedMethod := `"aaaaaaaaaa"`
+	for i := 0; i < 8; i++ {
+		chainedMethod += `.replace("a", "aaaaaaaaaa")`
+	}
+	if _, err := mustEval(t, chainedMethod); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("chained .replace() amplification: err = %v, want maximum length error", err)
+	}
+
+	// Single-step amplification from a column value (1000 * 100 > maxStringResultBytes).
+	evalWithCols := func(src string, cols map[string]string) (Value, error) {
+		compiled, err := Compile(src)
+		if err != nil {
+			t.Fatalf("compile %s: %v", src, err)
+		}
+		return compiled.Bind(func(colName string, _ uint32) (Value, error) {
+			return NewString(cols[colName]), nil
+		}).Eval(0)
+	}
+
+	if _, err := evalWithCols(`replace(s, "a", repl)`, map[string]string{
+		"s":    strings.Repeat("a", 1000),
+		"repl": strings.Repeat("b", 100),
+	}); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("single-step replace() amplification: err = %v, want maximum length error", err)
+	}
+
+	// Exact boundary: maxStringResultBytes succeeds, maxStringResultBytes+1 fails.
+	half := maxStringResultBytes / 2
+	val, err := evalWithCols(`replace(s, "a", repl)`, map[string]string{
+		"s":    "aa",
+		"repl": strings.Repeat("x", half),
+	})
+	if err != nil {
+		t.Fatalf("replace at exact limit failed: %v", err)
+	}
+	if len(val.AsString()) != maxStringResultBytes {
+		t.Errorf("len = %d, want %d", len(val.AsString()), maxStringResultBytes)
+	}
+
+	if _, err := evalWithCols(`replace(s, "a", repl)`, map[string]string{
+		"s":    "aaa",
+		"repl": strings.Repeat("x", half),
+	}); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("replace over limit: err = %v, want maximum length error", err)
+	}
+
+	// Exact boundary with old == "" and multi-byte UTF-8:
+	// "é" is 2 bytes, 1 rune -> strings.Count("é", "") == 2 -> len = 2 + 2*len(repl).
+	exactRepl := (maxStringResultBytes - 2) / 2
+	val, err = evalWithCols(`s.replace("", repl)`, map[string]string{
+		"s":    "é",
+		"repl": strings.Repeat("y", exactRepl),
+	})
+	if err != nil {
+		t.Fatalf("UTF-8 empty-old replace at exact limit failed: %v", err)
+	}
+	if len(val.AsString()) != maxStringResultBytes {
+		t.Errorf("len = %d, want %d", len(val.AsString()), maxStringResultBytes)
+	}
+
+	if _, err := evalWithCols(`s.replace("", repl)`, map[string]string{
+		"s":    "é",
+		"repl": strings.Repeat("y", exactRepl+1),
+	}); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("UTF-8 empty-old replace over limit: err = %v, want maximum length error", err)
+	}
+
+	// Shrinking replacement on a pre-existing string larger than maxStringResultBytes still succeeds,
+	// while growing it further is rejected.
+	large := strings.Repeat("ab", maxStringResultBytes)
+	val, err = evalWithCols(`replace(s, "ab", "x")`, map[string]string{"s": large})
+	if err != nil {
+		t.Fatalf("shrinking replace on large column failed: %v", err)
+	}
+	if len(val.AsString()) != maxStringResultBytes {
+		t.Errorf("shrinking replace len = %d, want %d", len(val.AsString()), maxStringResultBytes)
+	}
+	if _, err := evalWithCols(`s.replace("ab", "xyz")`, map[string]string{"s": large}); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("growing replace on large column: err = %v, want maximum length error", err)
+	}
+}
+
+func TestReplaceAllLimitHelper(t *testing.T) {
+	for _, tt := range []struct {
+		s, old, new string
+		maxLen      int
+		want        string
+		wantErr     bool
+	}{
+		{"héllo", "", "-", 12, "-h-é-l-l-o-", false}, // 6 bytes, 5 runes: 6 insertion points
+		{"héllo", "", "-", 11, "", true},
+		{"aaa", "a", "bb", 6, "bbbbbb", false},
+		{"aaa", "a", "bb", 5, "", true},
+		{"abab", "ab", "", 0, "", false}, // shrinking is always allowed
+		{"abc", "x", "yyyy", 3, "abc", false},
+		{strings.Repeat("a", 10), "a", "bb", math.MaxInt, strings.Repeat("bb", 10), false}, // no overflow
+	} {
+		got, err := replaceAllLimit(tt.s, tt.old, tt.new, tt.maxLen)
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("replaceAllLimit(%q, %q, %q, %d) = %q, %v; want %q, err=%v",
+				tt.s, tt.old, tt.new, tt.maxLen, got, err, tt.want, tt.wantErr)
+		}
+	}
+}
+
+func TestStringConcatLimits(t *testing.T) {
+	evalWithCols := func(src string, cols map[string]string) (Value, error) {
+		compiled, err := Compile(src)
+		if err != nil {
+			t.Fatalf("compile %s: %v", src, err)
+		}
+		return compiled.Bind(func(colName string, _ uint32) (Value, error) {
+			return NewString(cols[colName]), nil
+		}).Eval(0)
+	}
+
+	half := strings.Repeat("a", maxStringResultBytes/2)
+
+	// + at exact limit succeeds; +1 byte fails.
+	val, err := evalWithCols(`a + b`, map[string]string{"a": half, "b": half})
+	if err != nil {
+		t.Fatalf("a + b at exact limit failed: %v", err)
+	}
+	if len(val.AsString()) != maxStringResultBytes {
+		t.Errorf("len = %d, want %d", len(val.AsString()), maxStringResultBytes)
+	}
+	if _, err := evalWithCols(`a + b + "x"`, map[string]string{"a": half, "b": half}); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("a + b + \"x\" over limit: err = %v, want maximum length error", err)
+	}
+
+	// concat() at exact limit succeeds; +1 byte fails.
+	val, err = evalWithCols(`concat(a, b)`, map[string]string{"a": half, "b": half})
+	if err != nil {
+		t.Fatalf("concat at exact limit failed: %v", err)
+	}
+	if len(val.AsString()) != maxStringResultBytes {
+		t.Errorf("len = %d, want %d", len(val.AsString()), maxStringResultBytes)
+	}
+	if _, err := evalWithCols(`concat(a, b, "x")`, map[string]string{"a": half, "b": half}); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("concat over limit: err = %v, want maximum length error", err)
+	}
+}
+
+func TestParserLimits(t *testing.T) {
+	// 1. Expression length limit (both Compile and direct Parser.Parse).
+	atMaxLen := `"` + strings.Repeat("a", maxExprLength-2) + `"`
+	if len(atMaxLen) != maxExprLength {
+		t.Fatalf("setup: len = %d, want %d", len(atMaxLen), maxExprLength)
+	}
+	if _, err := Compile(atMaxLen); err != nil {
+		t.Fatalf("expression at maxExprLength failed: %v", err)
+	}
+	overMaxLen := `"` + strings.Repeat("a", maxExprLength-1) + `"`
+	if _, err := Compile(overMaxLen); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("Compile over maxExprLength: err = %v, want maximum length error", err)
+	}
+	if _, err := NewParser(overMaxLen).Parse(); err == nil || !strings.Contains(err.Error(), "maximum length") {
+		t.Errorf("Parser.Parse over maxExprLength: err = %v, want maximum length error", err)
+	}
+
+	// 2. Nesting depth limit across all recursive parser entry points.
+	depthCases := []struct {
+		name  string
+		build func(n int) string
+	}{
+		{
+			name: "parentheses",
+			build: func(n int) string {
+				return strings.Repeat("(", n) + "1" + strings.Repeat(")", n)
+			},
+		},
+		{
+			name: "nested_calls",
+			build: func(n int) string {
+				return strings.Repeat("abs(", n) + "1" + strings.Repeat(")", n)
+			},
+		},
+		{
+			name: "unary_not",
+			build: func(n int) string {
+				return strings.Repeat("not ", n) + "1"
+			},
+		},
+		{
+			name: "unary_minus",
+			build: func(n int) string {
+				return strings.Repeat("-", n) + "1"
+			},
+		},
+		{
+			name: "right_assoc_power",
+			build: func(n int) string {
+				return "1" + strings.Repeat("**1", n)
+			},
+		},
+	}
+
+	for _, tc := range depthCases {
+		t.Run("depth_"+tc.name, func(t *testing.T) {
+			if _, err := Compile(tc.build(maxExprDepth)); err != nil {
+				t.Fatalf("depth %d failed: %v", maxExprDepth, err)
+			}
+			if _, err := Compile(tc.build(maxExprDepth + 1)); err == nil || !strings.Contains(err.Error(), "maximum nesting depth") {
+				t.Errorf("depth %d: err = %v, want maximum nesting depth error", maxExprDepth+1, err)
+			}
+		})
+	}
+
+	// 3. AST node count limit (flat additions, chained methods, many call args).
+	// Each "+1" adds 2 AST nodes (IntLit + BinaryOp), starting from 1 IntLit.
+	maxAdds := (maxExprNodes - 1) / 2
+	atMaxNodes := "1" + strings.Repeat("+1", maxAdds)
+	if _, err := Compile(atMaxNodes); err != nil {
+		t.Fatalf("flat additions at %d nodes failed: %v", 1+2*maxAdds, err)
+	}
+	overMaxNodes := "1" + strings.Repeat("+1", maxAdds+1)
+	if _, err := Compile(overMaxNodes); err == nil || !strings.Contains(err.Error(), "maximum node count") {
+		t.Errorf("flat additions over maxExprNodes: err = %v, want maximum node count error", err)
+	}
+
+	// Chained method calls ("a".lower().lower()...).
+	tooManyMethods := `"a"` + strings.Repeat(".lower()", maxExprNodes/2)
+	if _, err := Compile(tooManyMethods); err == nil || !strings.Contains(err.Error(), "maximum node count") {
+		t.Errorf("excessive chained methods: err = %v, want maximum node count error", err)
+	}
+
+	// Excessive flat argument list.
+	manyArgs := "concat(" + strings.TrimSuffix(strings.Repeat("1,", maxExprNodes), ",") + ")"
+	if _, err := Compile(manyArgs); err == nil || !strings.Contains(err.Error(), "maximum node count") {
+		t.Errorf("excessive argument list: err = %v, want maximum node count error", err)
+	}
 }

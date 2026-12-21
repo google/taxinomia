@@ -12,15 +12,46 @@ import (
 	"strings"
 )
 
+const (
+	// maxExprLength is the maximum allowed expression source length in bytes.
+	maxExprLength = 4096
+	// maxExprDepth is the maximum allowed parser nesting depth.
+	maxExprDepth = 64
+	// maxExprNodes is the maximum allowed number of AST nodes per expression.
+	maxExprNodes = 512
+)
+
 // Parser parses tokens into an AST
 type Parser struct {
 	lexer *Lexer
 	cur   Token
+	depth int
+	nodes int
 }
 
 // NewParser creates a new parser
 func NewParser(input string) *Parser {
 	return &Parser{lexer: NewLexer(input)}
+}
+
+func (p *Parser) enterDepth() error {
+	p.depth++
+	if p.depth > maxExprDepth {
+		return fmt.Errorf("expression exceeds maximum nesting depth of %d", maxExprDepth)
+	}
+	return nil
+}
+
+func (p *Parser) leaveDepth() {
+	p.depth--
+}
+
+func (p *Parser) addNode() error {
+	p.nodes++
+	if p.nodes > maxExprNodes {
+		return fmt.Errorf("expression exceeds maximum node count of %d", maxExprNodes)
+	}
+	return nil
 }
 
 func (p *Parser) advance() error {
@@ -34,6 +65,9 @@ func (p *Parser) advance() error {
 
 // Parse parses the input and returns the AST
 func (p *Parser) Parse() (Node, error) {
+	if len(p.lexer.input) > maxExprLength {
+		return nil, fmt.Errorf("expression exceeds maximum length of %d bytes", maxExprLength)
+	}
 	if err := p.advance(); err != nil {
 		return nil, err
 	}
@@ -71,6 +105,9 @@ func (p *Parser) parseOr() (Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := p.addNode(); err != nil {
+			return nil, err
+		}
 		left = &BinaryOp{Op: op, Left: left, Right: right}
 	}
 	return left, nil
@@ -91,6 +128,9 @@ func (p *Parser) parseAnd() (Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := p.addNode(); err != nil {
+			return nil, err
+		}
 		left = &BinaryOp{Op: op, Left: left, Right: right}
 	}
 	return left, nil
@@ -98,12 +138,19 @@ func (p *Parser) parseAnd() (Node, error) {
 
 func (p *Parser) parseNot() (Node, error) {
 	if p.cur.Type == TOKEN_NOT {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		op := p.cur.Type
 		if err := p.advance(); err != nil {
 			return nil, err
 		}
 		expr, err := p.parseNot()
 		if err != nil {
+			return nil, err
+		}
+		if err := p.addNode(); err != nil {
 			return nil, err
 		}
 		return &UnaryOp{Op: op, Expr: expr}, nil
@@ -128,6 +175,9 @@ func (p *Parser) parseComparison() (Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := p.addNode(); err != nil {
+			return nil, err
+		}
 		left = &BinaryOp{Op: op, Left: left, Right: right}
 	}
 	return left, nil
@@ -146,6 +196,9 @@ func (p *Parser) parseAddSub() (Node, error) {
 		}
 		right, err := p.parseMulDiv()
 		if err != nil {
+			return nil, err
+		}
+		if err := p.addNode(); err != nil {
 			return nil, err
 		}
 		left = &BinaryOp{Op: op, Left: left, Right: right}
@@ -169,6 +222,9 @@ func (p *Parser) parseMulDiv() (Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := p.addNode(); err != nil {
+			return nil, err
+		}
 		left = &BinaryOp{Op: op, Left: left, Right: right}
 	}
 	return left, nil
@@ -182,12 +238,19 @@ func (p *Parser) parsePower() (Node, error) {
 
 	// Power is right-associative
 	if p.cur.Type == TOKEN_POWER {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		op := p.cur.Type
 		if err := p.advance(); err != nil {
 			return nil, err
 		}
 		right, err := p.parsePower()
 		if err != nil {
+			return nil, err
+		}
+		if err := p.addNode(); err != nil {
 			return nil, err
 		}
 		return &BinaryOp{Op: op, Left: left, Right: right}, nil
@@ -197,12 +260,19 @@ func (p *Parser) parsePower() (Node, error) {
 
 func (p *Parser) parseUnary() (Node, error) {
 	if p.cur.Type == TOKEN_MINUS {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		op := p.cur.Type
 		if err := p.advance(); err != nil {
 			return nil, err
 		}
 		expr, err := p.parseUnary()
 		if err != nil {
+			return nil, err
+		}
+		if err := p.addNode(); err != nil {
 			return nil, err
 		}
 		return &UnaryOp{Op: op, Expr: expr}, nil
@@ -225,11 +295,20 @@ func (p *Parser) parsePostfix() (Node, error) {
 				if err != nil {
 					return nil, err
 				}
+				if err := p.addNode(); err != nil {
+					return nil, err
+				}
 				node = &CallExpr{Func: ident.Name, Args: args}
 			} else if attr, ok := node.(*AttrAccess); ok {
 				// Method call like str.upper()
 				args, err := p.parseArgs()
 				if err != nil {
+					return nil, err
+				}
+				if err := p.addNode(); err != nil {
+					return nil, err
+				}
+				if err := p.addNode(); err != nil {
 					return nil, err
 				}
 				node = &CallExpr{Func: "__method__", Args: append([]Node{attr.Obj, &StringLit{Value: attr.Attr}}, args...)}
@@ -244,6 +323,9 @@ func (p *Parser) parsePostfix() (Node, error) {
 			if p.cur.Type != TOKEN_IDENT {
 				return nil, fmt.Errorf("expected identifier after '.', got %v", p.cur.Type)
 			}
+			if err := p.addNode(); err != nil {
+				return nil, err
+			}
 			node = &AttrAccess{Obj: node, Attr: p.cur.Value}
 			if err := p.advance(); err != nil {
 				return nil, err
@@ -255,6 +337,11 @@ func (p *Parser) parsePostfix() (Node, error) {
 }
 
 func (p *Parser) parseArgs() ([]Node, error) {
+	if err := p.enterDepth(); err != nil {
+		return nil, err
+	}
+	defer p.leaveDepth()
+
 	// Skip '('
 	if err := p.advance(); err != nil {
 		return nil, err
@@ -301,6 +388,9 @@ func (p *Parser) parsePrimary() (Node, error) {
 		if !strings.Contains(numStr, ".") && !strings.ContainsAny(numStr, "eE") {
 			intVal, err := strconv.ParseInt(numStr, 10, 64)
 			if err == nil {
+				if err := p.addNode(); err != nil {
+					return nil, err
+				}
 				return &IntLit{Value: intVal}, nil
 			}
 			// Fall through to float parsing if int parsing fails (e.g., overflow)
@@ -309,11 +399,17 @@ func (p *Parser) parsePrimary() (Node, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid number: %s", numStr)
 		}
+		if err := p.addNode(); err != nil {
+			return nil, err
+		}
 		return &NumberLit{Value: val}, nil
 
 	case TOKEN_STRING:
 		val := p.cur.Value
 		if err := p.advance(); err != nil {
+			return nil, err
+		}
+		if err := p.addNode(); err != nil {
 			return nil, err
 		}
 		return &StringLit{Value: val}, nil
@@ -323,9 +419,16 @@ func (p *Parser) parsePrimary() (Node, error) {
 		if err := p.advance(); err != nil {
 			return nil, err
 		}
+		if err := p.addNode(); err != nil {
+			return nil, err
+		}
 		return &Ident{Name: name}, nil
 
 	case TOKEN_LPAREN:
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		if err := p.advance(); err != nil {
 			return nil, err
 		}
