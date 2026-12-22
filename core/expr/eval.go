@@ -194,6 +194,47 @@ func (v Value) AsBool() bool {
 	}
 }
 
+// maxStringResultBytes bounds how far replace(), concat() and string
+// concatenation (+) can grow a string, so nested or repeated calls cannot
+// amplify memory without limit. It is not a limit on string values in
+// general: column values and the results of other functions are never
+// checked against it.
+//
+//   - concat() and +: an error if the result would be longer than
+//     maxStringResultBytes, whatever the length of the operands.
+//   - replace(): an error only if the replacement makes the string longer
+//     (len(new) > len(old), with at least one match) and the result would
+//     be longer than maxStringResultBytes. A replacement that does not grow
+//     the string is always allowed, even when the input is already longer
+//     than the limit, so existing long column values can still be edited
+//     or shortened.
+const maxStringResultBytes = 64 * 1024
+
+// replaceAllLimit is strings.ReplaceAll with a growth limit. If the
+// replacement makes s longer and the result would exceed maxLen, it returns
+// an error before allocating the result. If the replacement does not make s
+// longer (len(new) <= len(old), or no match), it never fails, even when s
+// itself is longer than maxLen.
+func replaceAllLimit(s, old, new string, maxLen int) (string, error) {
+	if old == new {
+		return s, nil
+	}
+	if len(new) > len(old) {
+		// For old == "", strings.Count returns utf8.RuneCountInString(s)+1,
+		// the number of insertion points strings.ReplaceAll uses.
+		count := strings.Count(s, old)
+		if count == 0 {
+			return s, nil
+		}
+		// len(s) + count*growth > maxLen, written so it cannot overflow.
+		growth := len(new) - len(old)
+		if len(s) > maxLen || (maxLen-len(s))/growth < count {
+			return "", fmt.Errorf("replace() result exceeds maximum length of %d bytes", maxLen)
+		}
+	}
+	return strings.ReplaceAll(s, old, new), nil
+}
+
 // ColumnGetter is a function that retrieves a column value by name for a given row
 type ColumnGetter func(colName string, rowIndex uint32) (Value, error)
 
@@ -297,7 +338,11 @@ func (e *Evaluator) eval(node Node, row uint32) (Value, error) {
 func (e *Evaluator) evalBinaryOp(op TokenType, left, right Value) (Value, error) {
 	// String concatenation with +
 	if op == TOKEN_PLUS && (left.IsString() || right.IsString()) {
-		return NewString(left.AsString() + right.AsString()), nil
+		l, r := left.AsString(), right.AsString()
+		if len(l) > maxStringResultBytes || len(r) > maxStringResultBytes-len(l) {
+			return NilValue(), fmt.Errorf("string concatenation result exceeds maximum length of %d bytes", maxStringResultBytes)
+		}
+		return NewString(l + r), nil
 	}
 
 	// Comparison operators work on both numbers and strings
@@ -642,9 +687,20 @@ func (e *Evaluator) evalFunc(name string, args []Value) (Value, error) {
 		return maxVal, nil
 
 	case "concat":
+		total := 0
+		strs := make([]string, len(args))
+		for i, arg := range args {
+			s := arg.AsString()
+			if len(s) > maxStringResultBytes-total {
+				return NilValue(), fmt.Errorf("concat() result exceeds maximum length of %d bytes", maxStringResultBytes)
+			}
+			total += len(s)
+			strs[i] = s
+		}
 		var sb strings.Builder
-		for _, arg := range args {
-			sb.WriteString(arg.AsString())
+		sb.Grow(total)
+		for _, s := range strs {
+			sb.WriteString(s)
 		}
 		return NewString(sb.String()), nil
 
@@ -670,7 +726,11 @@ func (e *Evaluator) evalFunc(name string, args []Value) (Value, error) {
 		if len(args) != 3 {
 			return NilValue(), fmt.Errorf("replace() takes 3 arguments")
 		}
-		return NewString(strings.ReplaceAll(args[0].AsString(), args[1].AsString(), args[2].AsString())), nil
+		res, err := replaceAllLimit(args[0].AsString(), args[1].AsString(), args[2].AsString(), maxStringResultBytes)
+		if err != nil {
+			return NilValue(), err
+		}
+		return NewString(res), nil
 
 	case "split":
 		if len(args) != 2 {
@@ -1034,7 +1094,11 @@ func (e *Evaluator) evalMethod(obj Value, method string, args []Value) (Value, e
 			if len(args) != 2 {
 				return NilValue(), fmt.Errorf("replace() takes 2 arguments")
 			}
-			return NewString(strings.ReplaceAll(s, args[0].AsString(), args[1].AsString())), nil
+			res, err := replaceAllLimit(s, args[0].AsString(), args[1].AsString(), maxStringResultBytes)
+			if err != nil {
+				return NilValue(), err
+			}
+			return NewString(res), nil
 		case "split":
 			if len(args) != 1 {
 				return NilValue(), fmt.Errorf("split() takes 1 argument")
