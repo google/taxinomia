@@ -7,6 +7,6 @@ package buildinfo
 // importers of the library display; the link-time stamp (when present)
 // overrides it and adds the commit hash and dirty flag.
 const (
-	sourceRevision = "250"
+	sourceRevision = "252"
 	sourceDate     = "2026-12-22"
 )
